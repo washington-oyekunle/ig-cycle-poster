@@ -1,239 +1,437 @@
 #!/usr/bin/env python3
 """
 ig-cycle-poster
-Smart looping Instagram video poster.
+================
+A smart, zero-maintenance Instagram video cycler.
 
-Features:
-- Automatic ffmpeg re-encoding to Instagram-friendly 1080x1920 (9:16)
-- Human-like random delays (45-75 min by default)
-- Intelligent cycle tracking (skips already-posted videos, restarts only after full cycle)
-- Support for Reels, Stories, or both
-- Persistent progress across restarts
-- Session reuse to reduce login challenges
+Drop videos in a folder → run once → it posts forever with human-like timing,
+automatic Instagram-optimized re-encoding, and intelligent cycle tracking.
 """
 
+from __future__ import annotations
+
+import argparse
 import json
-import time
-import random
 import logging
-import subprocess
+import os
+import random
 import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.panel import Panel
+from rich.table import Table
+
 from instagrapi import Client
-from instagrapi.exceptions import LoginRequired, ClientError
+from instagrapi.exceptions import ClientError, LoginRequired
 
-# ================== CONFIG ==================
-IG_USERNAME = "your_instagram_username"
-IG_PASSWORD = "your_instagram_password"
-
-VIDEOS_DIR = Path("videos")
-PROCESSED_DIR = Path("processed")          # temporary re-encoded files
-SESSION_FILE = Path("session.json")
-PROGRESS_FILE = Path("progress.json")
-
-# Posting mode: "reel", "story", or "both"
-POST_MODE = "reel"
-
-# Delay range in seconds (45–75 minutes by default)
-MIN_DELAY = 45 * 60
-MAX_DELAY = 75 * 60
-
-DEFAULT_CAPTION = ""
-# ============================================
-
+# ---------------------------------------------------------------------------
+# Logging setup (pretty console + file)
+# ---------------------------------------------------------------------------
+console = Console()
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
+    format="%(message)s",
+    datefmt="[%X]",
     handlers=[
-        logging.FileHandler("poster.log"),
-        logging.StreamHandler()
-    ]
+        RichHandler(console=console, rich_tracebacks=True, show_path=False),
+        logging.FileHandler("poster.log", encoding="utf-8"),
+    ],
 )
-logger = logging.getLogger(__name__)
-
-PROCESSED_DIR.mkdir(exist_ok=True)
+logger = logging.getLogger("ig-cycle-poster")
 
 
-def check_ffmpeg():
-    if shutil.which("ffmpeg") is None:
-        raise RuntimeError(
-            "ffmpeg not found. Please install ffmpeg and make sure it is available in your PATH.\n"
-            "  macOS: brew install ffmpeg\n"
-            "  Ubuntu/Debian: sudo apt install ffmpeg\n"
-            "  Windows: download from https://ffmpeg.org/download.html"
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+@dataclass
+class Config:
+    username: str
+    password: str
+    post_mode: str = "reel"  # reel | story | both
+    min_delay: int = 45 * 60
+    max_delay: int = 75 * 60
+    videos_dir: Path = Path("videos")
+    processed_dir: Path = Path("processed")
+    session_file: Path = Path("session.json")
+    progress_file: Path = Path("progress.json")
+    default_caption: str = ""
+    keep_processed: bool = False
+    min_duration: int = 3
+    max_duration: int = 90  # 0 = no limit
+    dry_run: bool = False
+
+    @classmethod
+    def from_env(cls, dry_run: bool = False) -> "Config":
+        load_dotenv()
+
+        def get_int(key: str, default: int) -> int:
+            val = os.getenv(key)
+            return int(val) if val is not None else default
+
+        def get_bool(key: str, default: bool) -> bool:
+            val = os.getenv(key)
+            if val is None:
+                return default
+            return val.lower() in ("1", "true", "yes", "on")
+
+        username = os.getenv("IG_USERNAME", "").strip()
+        password = os.getenv("IG_PASSWORD", "").strip()
+
+        if not username or not password:
+            console.print(
+                "[bold red]Missing credentials.[/] "
+                "Set IG_USERNAME and IG_PASSWORD in a .env file or environment."
+            )
+            sys.exit(1)
+
+        post_mode = os.getenv("POST_MODE", "reel").lower().strip()
+        if post_mode not in ("reel", "story", "both"):
+            console.print(f"[bold red]Invalid POST_MODE:[/] {post_mode}")
+            sys.exit(1)
+
+        min_minutes = get_int("MIN_DELAY_MINUTES", 45)
+        max_minutes = get_int("MAX_DELAY_MINUTES", 75)
+
+        return cls(
+            username=username,
+            password=password,
+            post_mode=post_mode,
+            min_delay=min_minutes * 60,
+            max_delay=max_minutes * 60,
+            videos_dir=Path(os.getenv("VIDEOS_DIR", "videos")),
+            processed_dir=Path(os.getenv("PROCESSED_DIR", "processed")),
+            session_file=Path(os.getenv("SESSION_FILE", "session.json")),
+            progress_file=Path(os.getenv("PROGRESS_FILE", "progress.json")),
+            default_caption=os.getenv("DEFAULT_CAPTION", ""),
+            keep_processed=get_bool("KEEP_PROCESSED", False),
+            min_duration=get_int("MIN_DURATION", 3),
+            max_duration=get_int("MAX_DURATION", 90),
+            dry_run=dry_run,
         )
 
 
-def get_video_list() -> list[Path]:
-    """Return sorted list of video files"""
-    videos = sorted(
-        list(VIDEOS_DIR.glob("*.mp4")) + list(VIDEOS_DIR.glob("*.mov"))
-    )
-    return videos
+# ---------------------------------------------------------------------------
+# Core Poster
+# ---------------------------------------------------------------------------
+class CyclePoster:
+    def __init__(self, config: Config):
+        self.cfg = config
+        self.cfg.processed_dir.mkdir(exist_ok=True)
+        self.client: Optional[Client] = None
 
+    # ---- helpers ----------------------------------------------------------
+    def check_ffmpeg(self) -> None:
+        if shutil.which("ffmpeg") is None:
+            raise RuntimeError(
+                "ffmpeg not found.\n"
+                "  macOS:        brew install ffmpeg\n"
+                "  Ubuntu/Debian: sudo apt install ffmpeg\n"
+                "  Windows:     https://ffmpeg.org/download.html"
+            )
 
-def get_caption(video_path: Path) -> str:
-    """Load caption from matching .txt file, otherwise use default"""
-    txt_path = video_path.with_suffix(".txt")
-    if txt_path.exists():
-        return txt_path.read_text(encoding="utf-8").strip()
-    return DEFAULT_CAPTION
+    def get_videos(self) -> list[Path]:
+        if not self.cfg.videos_dir.exists():
+            self.cfg.videos_dir.mkdir(parents=True, exist_ok=True)
+            logger.warning(f"Created empty videos folder: {self.cfg.videos_dir}")
+            return []
 
+        videos = sorted(
+            list(self.cfg.videos_dir.glob("*.mp4"))
+            + list(self.cfg.videos_dir.glob("*.mov"))
+            + list(self.cfg.videos_dir.glob("*.MP4"))
+            + list(self.cfg.videos_dir.glob("*.MOV"))
+        )
+        return videos
 
-def load_progress() -> set[str]:
-    if PROGRESS_FILE.exists():
-        data = json.loads(PROGRESS_FILE.read_text())
-        return set(data.get("posted", []))
-    return set()
+    def get_caption(self, video: Path) -> str:
+        txt = video.with_suffix(".txt")
+        if txt.exists():
+            return txt.read_text(encoding="utf-8").strip()
+        return self.cfg.default_caption
 
+    def load_progress(self) -> set[str]:
+        if self.cfg.progress_file.exists():
+            try:
+                data = json.loads(self.cfg.progress_file.read_text(encoding="utf-8"))
+                return set(data.get("posted", []))
+            except Exception:
+                return set()
+        return set()
 
-def save_progress(posted: set[str]):
-    PROGRESS_FILE.write_text(json.dumps({"posted": list(posted)}, indent=2))
+    def save_progress(self, posted: set[str]) -> None:
+        self.cfg.progress_file.write_text(
+            json.dumps({"posted": sorted(posted)}, indent=2),
+            encoding="utf-8",
+        )
 
-
-def reencode_for_instagram(input_path: Path) -> Path:
-    """
-    Re-encode any video to Instagram-friendly format:
-    - Exactly 1080x1920 (9:16) with smart padding
-    - H.264 High profile + yuv420p
-    - AAC 128k audio
-    - Faststart for quick playback
-    """
-    output_path = PROCESSED_DIR / f"{input_path.stem}_ig.mp4"
-
-    # Scale + pad to 1080x1920 while preserving aspect ratio
-    vf = (
-        "scale=1080:1920:force_original_aspect_ratio=decrease,"
-        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
-        "setsar=1,format=yuv420p"
-    )
-
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", str(input_path),
-        "-vf", vf,
-        "-c:v", "libx264",
-        "-profile:v", "high",
-        "-preset", "medium",
-        "-b:v", "10M",
-        "-maxrate", "14M",
-        "-bufsize", "20M",
-        "-g", "60",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-ar", "48000",
-        "-movflags", "+faststart",
-        str(output_path)
-    ]
-
-    logger.info(f"Re-encoding {input_path.name} → Instagram format...")
-    result = subprocess.run(cmd, capture_output=True, text=True)
-
-    if result.returncode != 0:
-        logger.error(f"ffmpeg failed:\n{result.stderr}")
-        raise RuntimeError(f"Failed to re-encode {input_path.name}")
-
-    logger.info(f"Re-encoded successfully: {output_path.name}")
-    return output_path
-
-
-def login() -> Client:
-    cl = Client()
-    if SESSION_FILE.exists():
+    def get_duration(self, path: Path) -> float:
+        """Return video duration in seconds using ffprobe."""
         try:
-            cl.load_settings(SESSION_FILE)
-            cl.get_timeline_feed()  # validate session
-            logger.info("Loaded existing session")
-            return cl
+            cmd = [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return float(result.stdout.strip())
         except Exception:
-            logger.warning("Session invalid or expired, logging in again...")
+            return 0.0
 
-    cl.login(IG_USERNAME, IG_PASSWORD)
-    cl.dump_settings(SESSION_FILE)
-    logger.info("Logged in and saved new session")
-    return cl
+    def is_valid_duration(self, path: Path) -> bool:
+        duration = self.get_duration(path)
+        if duration <= 0:
+            return True  # can't determine, allow
+
+        if duration < self.cfg.min_duration:
+            logger.warning(
+                f"Skipping {path.name}: too short ({duration:.1f}s < {self.cfg.min_duration}s)"
+            )
+            return False
+
+        if self.cfg.max_duration > 0 and duration > self.cfg.max_duration:
+            logger.warning(
+                f"Skipping {path.name}: too long ({duration:.1f}s > {self.cfg.max_duration}s)"
+            )
+            return False
+
+        return True
+
+    # ---- re-encoding ------------------------------------------------------
+    def reencode(self, input_path: Path) -> Path:
+        output_path = self.cfg.processed_dir / f"{input_path.stem}_ig.mp4"
+
+        vf = (
+            "scale=1080:1920:force_original_aspect_ratio=decrease,"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,"
+            "setsar=1,format=yuv420p"
+        )
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(input_path),
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-preset",
+            "medium",
+            "-b:v",
+            "10M",
+            "-maxrate",
+            "14M",
+            "-bufsize",
+            "20M",
+            "-g",
+            "60",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+
+        logger.info(f"Re-encoding [cyan]{input_path.name}[/] → Instagram format...")
+        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        if result.returncode != 0:
+            logger.error(result.stderr[-1500:] if result.stderr else "Unknown ffmpeg error")
+            raise RuntimeError(f"ffmpeg failed for {input_path.name}")
+
+        return output_path
+
+    # ---- Instagram client -------------------------------------------------
+    def login(self) -> Client:
+        cl = Client()
+
+        if self.cfg.session_file.exists():
+            try:
+                cl.load_settings(self.cfg.session_file)
+                cl.get_timeline_feed()
+                logger.info("Session loaded successfully")
+                return cl
+            except Exception:
+                logger.warning("Session invalid or expired — logging in again")
+
+        cl.login(self.cfg.username, self.cfg.password)
+        cl.dump_settings(self.cfg.session_file)
+        logger.info("Logged in and saved new session")
+        return cl
+
+    def post(self, video: Path, caption: str) -> bool:
+        if self.cfg.dry_run:
+            logger.info(f"[DRY-RUN] Would post: {video.name}")
+            return True
+
+        ig_path = None
+        try:
+            ig_path = self.reencode(video)
+            success = False
+
+            if self.cfg.post_mode in ("reel", "both"):
+                logger.info(f"Uploading as [bold green]Reel[/]: {video.name}")
+                media = self.client.clip_upload(ig_path, caption=caption)
+                logger.info(f"Reel live → https://www.instagram.com/p/{media.code}/")
+                success = True
+
+            if self.cfg.post_mode in ("story", "both"):
+                logger.info(f"Uploading as [bold magenta]Story[/]: {video.name}")
+                self.client.video_upload_to_story(ig_path, caption=caption)
+                logger.info("Story posted")
+                success = True
+
+            return success
+
+        except Exception as e:
+            logger.error(f"Failed to post {video.name}: {e}")
+            return False
+
+        finally:
+            if ig_path and not self.cfg.keep_processed:
+                try:
+                    ig_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    # ---- main loop --------------------------------------------------------
+    def run(self) -> None:
+        self.check_ffmpeg()
+        self.client = self.login()
+
+        videos = self.get_videos()
+        if not videos:
+            logger.error("No videos found. Put .mp4 / .mov files in the videos/ folder.")
+            return
+
+        # Pretty status
+        table = Table(title="ig-cycle-poster", show_header=False, box=None)
+        table.add_row("Videos found", str(len(videos)))
+        table.add_row("Post mode", self.cfg.post_mode)
+        table.add_row(
+            "Delay range",
+            f"{self.cfg.min_delay // 60}–{self.cfg.max_delay // 60} min",
+        )
+        table.add_row("Dry run", str(self.cfg.dry_run))
+        console.print(Panel(table, border_style="blue"))
+
+        posted = self.load_progress()
+        logger.info(f"Resuming cycle — {len(posted)}/{len(videos)} already posted")
+
+        while True:
+            # Refresh video list in case user added new files
+            videos = self.get_videos()
+            if not videos:
+                logger.warning("No videos left. Waiting 10 minutes...")
+                time.sleep(600)
+                continue
+
+            next_video = None
+            for v in videos:
+                if v.name not in posted and self.is_valid_duration(v):
+                    next_video = v
+                    break
+
+            # Full cycle completed
+            if next_video is None:
+                # Check if we only have invalid videos left
+                valid_left = [v for v in videos if self.is_valid_duration(v)]
+                if not valid_left:
+                    logger.error("No valid-duration videos remaining. Exiting.")
+                    return
+
+                logger.info("[bold green]✅ Full cycle complete.[/] Restarting from the top.")
+                posted.clear()
+                self.save_progress(posted)
+                continue
+
+            caption = self.get_caption(next_video)
+            success = self.post(next_video, caption)
+
+            if success:
+                posted.add(next_video.name)
+                self.save_progress(posted)
+                logger.info(
+                    f"Progress: [bold]{len(posted)}/{len(videos)}[/] in current cycle"
+                )
+
+            # Human-like random delay
+            delay = random.randint(self.cfg.min_delay, self.cfg.max_delay)
+            minutes = delay // 60
+            seconds = delay % 60
+            logger.info(f"Next post in approximately [cyan]{minutes}m {seconds}s[/]")
+            time.sleep(delay)
 
 
-def post_video(cl: Client, video_path: Path, caption: str) -> bool:
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="ig-cycle-poster — endless Instagram video cycler",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python post_videos.py              # normal run
+  python post_videos.py --dry-run    # test without posting
+  python post_videos.py --status     # show current progress
+        """,
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simulate posting without actually uploading",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show current progress and exit",
+    )
+    args = parser.parse_args()
+
+    config = Config.from_env(dry_run=args.dry_run)
+    poster = CyclePoster(config)
+
+    if args.status:
+        videos = poster.get_videos()
+        posted = poster.load_progress()
+        console.print(
+            Panel(
+                f"[bold]Videos:[/] {len(videos)}\n"
+                f"[bold]Posted this cycle:[/] {len(posted)}\n"
+                f"[bold]Remaining:[/] {len(videos) - len(posted)}",
+                title="Status",
+                border_style="green",
+            )
+        )
+        return
+
     try:
-        # Always re-encode for maximum compatibility
-        ig_path = reencode_for_instagram(video_path)
-
-        success = False
-
-        if POST_MODE in ("reel", "both"):
-            logger.info(f"Uploading as Reel: {video_path.name}")
-            media = cl.clip_upload(ig_path, caption=caption)
-            logger.info(f"Reel posted → https://www.instagram.com/p/{media.code}/")
-            success = True
-
-        if POST_MODE in ("story", "both"):
-            logger.info(f"Uploading as Story: {video_path.name}")
-            cl.video_upload_to_story(ig_path, caption=caption)
-            logger.info("Story posted successfully")
-            success = True
-
-        # Clean up temporary re-encoded file
-        try:
-            ig_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-        return success
-
+        poster.run()
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Stopped by user.[/]")
     except Exception as e:
-        logger.error(f"Failed to post {video_path.name}: {e}")
-        return False
-
-
-def main():
-    check_ffmpeg()
-
-    if not VIDEOS_DIR.exists():
-        logger.error(f"Videos folder not found: {VIDEOS_DIR.resolve()}")
-        logger.info("Create a 'videos' folder and put your .mp4 / .mov files inside.")
-        return
-
-    cl = login()
-    videos = get_video_list()
-
-    if not videos:
-        logger.error("No video files found in the videos folder")
-        return
-
-    logger.info(f"Found {len(videos)} videos | Mode: {POST_MODE}")
-    logger.info("Starting continuous cycling poster...")
-
-    posted = load_progress()
-
-    while True:
-        # Find the next video that has not been posted in the current cycle
-        next_video = None
-        for video in videos:
-            if video.name not in posted:
-                next_video = video
-                break
-
-        # Full cycle completed → reset and start over
-        if next_video is None:
-            logger.info("✅ Full cycle completed. Starting over from the top.")
-            posted.clear()
-            save_progress(posted)
-            continue
-
-        caption = get_caption(next_video)
-        success = post_video(cl, next_video, caption)
-
-        if success:
-            posted.add(next_video.name)
-            save_progress(posted)
-            logger.info(f"Progress: {len(posted)}/{len(videos)} in current cycle")
-
-        # Human-like random delay
-        delay = random.randint(MIN_DELAY, MAX_DELAY)
-        minutes = delay // 60
-        logger.info(f"Next post in approximately {minutes} minutes...")
-        time.sleep(delay)
+        logger.exception(f"Fatal error: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
