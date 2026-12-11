@@ -1,0 +1,31 @@
+# Secrets & session
+session.json
+progress.json
+poster.log
+
+# Videos & temporary files
+videos/
+processed/
+*.mp4
+*.mov
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
