@@ -1,4 +1,5 @@
 # Secrets & session
+.env
 session.json
 progress.json
 poster.log
